@@ -1,0 +1,252 @@
+{
+  "name": "LendLoop Request Notification",
+  "nodes": [
+    {
+      "typeVersion": 2,
+      "position": [
+        0,
+        300
+      ],
+      "id": "rn-webhook",
+      "name": "Request Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "webhookId": "lendloop-request-notification",
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "lendloop-request",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
+      }
+    },
+    {
+      "typeVersion": 2,
+      "position": [
+        240,
+        300
+      ],
+      "id": "rn-verify",
+      "name": "Verify HMAC",
+      "type": "n8n-nodes-base.code",
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const crypto = require('crypto');\n\nfunction header(headers, name) {\n  if (!headers) return '';\n  const target = name.toLowerCase();\n  for (const [key, value] of Object.entries(headers)) {\n    if (key.toLowerCase() === target) return String(value ?? '');\n  }\n  return '';\n}\n\nfunction timingSafeEqual(a, b) {\n  const left = Buffer.from(String(a));\n  const right = Buffer.from(String(b));\n  if (left.length !== right.length) return false;\n  return crypto.timingSafeEqual(left, right);\n}\n\nconst item = $input.first();\nconst secret = $env.LENDLOOP_HMAC_SECRET;\nif (!secret) {\n  throw new Error('LENDLOOP_HMAC_SECRET is not set');\n}\n\nconst headers = item.json.headers || {};\nconst signature = header(headers, 'x-lendloop-signature');\nconst timestamp = header(headers, 'x-lendloop-timestamp');\nlet raw = '';\nif (item.binary && item.binary.data) {\n  raw = (await this.helpers.getBinaryDataBuffer(0, 'data')).toString('utf8');\n} else if (typeof item.json.body === 'string') {\n  raw = item.json.body;\n} else if (item.json.body) {\n  raw = JSON.stringify(item.json.body);\n}\n\nconst now = Math.floor(Date.now() / 1000);\nconst ts = Number(timestamp);\nconst fresh = Number.isFinite(ts) && Math.abs(now - ts) <= 300;\nconst expected = 'sha256=' + crypto.createHmac('sha256', secret).update(timestamp + '.' + raw).digest('hex');\nconst valid = Boolean(signature) && fresh && timingSafeEqual(signature, expected);\n\nlet payload = {};\nif (valid) {\n  payload = raw ? JSON.parse(raw) : {};\n}\n\nreturn [{\n  json: {\n    valid,\n    reason: !signature || !timestamp ? 'missing' : !fresh ? 'stale' : valid ? 'ok' : 'mismatch',\n    payload,\n  },\n}];"
+      }
+    },
+    {
+      "typeVersion": 2,
+      "position": [
+        480,
+        300
+      ],
+      "id": "rn-if",
+      "name": "Signature valid?",
+      "type": "n8n-nodes-base.if",
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "valid-check",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "typeVersion": 1.1,
+      "position": [
+        720,
+        480
+      ],
+      "id": "rn-401",
+      "name": "Reject unsigned",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { \"error\": \"Unauthorized\", \"reason\": $json.reason } }}",
+        "options": {
+          "responseCode": 401
+        }
+      }
+    },
+    {
+      "typeVersion": 2,
+      "position": [
+        720,
+        200
+      ],
+      "id": "rn-notify",
+      "name": "Notify recipient",
+      "type": "n8n-nodes-base.code",
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const payload = $json.payload || {};\nconst summary = [\n  'LendLoop notification',\n  payload.status || 'update',\n  payload.toolName || 'tool',\n  payload.recipientRole || 'member',\n  payload.recipientDisplayName || 'Neighbor',\n  (payload.startDate || '') + ' to ' + (payload.endDate || ''),\n].join(' | ');\n\nconsole.log(summary);\n\nconst slackUrl = $env.SLACK_WEBHOOK_URL;\nif (slackUrl) {\n  await this.helpers.httpRequest({\n    method: 'POST',\n    url: slackUrl,\n    body: { text: summary },\n    json: true,\n  });\n}\n\nreturn [{\n  json: {\n    requestId: payload.requestId,\n    status: payload.status,\n    idempotencyKey: payload.idempotencyKey,\n    summary: 'Notification sent',\n  },\n}];"
+      }
+    },
+    {
+      "typeVersion": 2,
+      "position": [
+        960,
+        200
+      ],
+      "id": "rn-sign",
+      "name": "Sign write-back",
+      "type": "n8n-nodes-base.code",
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const crypto = require('crypto');\nconst secret = $env.LENDLOOP_HMAC_SECRET;\nif (!secret) {\n  throw new Error('LENDLOOP_HMAC_SECRET is not set');\n}\nreturn $input.all().map((item) => {\n  const body = {\n    idempotencyKey: item.json.idempotencyKey,\n    status: 'sent',\n    summary: item.json.summary || 'Notification sent',\n    requestId: item.json.requestId,\n    kind: item.json.kind || 'notification',\n    event: item.json.status || item.json.event || 'status',\n  };\n  const rawBody = JSON.stringify(body);\n  const timestamp = String(Math.floor(Date.now() / 1000));\n  const signature = 'sha256=' + crypto.createHmac('sha256', secret).update(timestamp + '.' + rawBody).digest('hex');\n  return { json: { rawBody, timestamp, signature } };\n});"
+      }
+    },
+    {
+      "typeVersion": 4.2,
+      "position": [
+        1200,
+        200
+      ],
+      "id": "rn-write",
+      "name": "Write activity to Convex",
+      "type": "n8n-nodes-base.httpRequest",
+      "retryOnFail": true,
+      "maxTries": 4,
+      "waitBetweenTries": 2000,
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CONVEX_SITE_URL }}/n8n/activity",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "X-LendLoop-Signature",
+              "value": "={{ $json.signature }}"
+            },
+            {
+              "name": "X-LendLoop-Timestamp",
+              "value": "={{ $json.timestamp }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "string",
+        "body": "={{ $json.rawBody }}",
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "options": {
+          "timeout": 10000
+        }
+      }
+    },
+    {
+      "typeVersion": 1.1,
+      "position": [
+        1440,
+        200
+      ],
+      "id": "rn-200",
+      "name": "Acknowledge",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { \"ok\": true } }}",
+        "options": {
+          "responseCode": 200
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Request Webhook": {
+      "main": [
+        [
+          {
+            "node": "Verify HMAC",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify HMAC": {
+      "main": [
+        [
+          {
+            "node": "Signature valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Signature valid?": {
+      "main": [
+        [
+          {
+            "node": "Notify recipient",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Reject unsigned",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notify recipient": {
+      "main": [
+        [
+          {
+            "node": "Sign write-back",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign write-back": {
+      "main": [
+        [
+          {
+            "node": "Write activity to Convex",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Write activity to Convex": {
+      "main": [
+        [
+          {
+            "node": "Acknowledge",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}

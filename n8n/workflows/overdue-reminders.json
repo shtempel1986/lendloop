@@ -1,0 +1,440 @@
+{
+  "name": "LendLoop Overdue Reminders",
+  "nodes": [
+    {
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        200
+      ],
+      "id": "or-schedule",
+      "name": "Daily 08:00",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 8 * * *"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "typeVersion": 1,
+      "position": [
+        0,
+        400
+      ],
+      "id": "or-manual",
+      "name": "Run manually",
+      "type": "n8n-nodes-base.manualTrigger",
+      "parameters": {}
+    },
+    {
+      "typeVersion": 2,
+      "position": [
+        240,
+        300
+      ],
+      "id": "or-sign-get",
+      "name": "Sign overdue fetch",
+      "type": "n8n-nodes-base.code",
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const crypto = require('crypto');\nconst secret = $env.LENDLOOP_HMAC_SECRET;\nif (!secret) {\n  throw new Error('LENDLOOP_HMAC_SECRET is not set');\n}\nconst timestamp = String(Math.floor(Date.now() / 1000));\nconst signature = 'sha256=' + crypto.createHmac('sha256', secret).update(timestamp + '.').digest('hex');\nreturn [{ json: { timestamp, signature } }];"
+      }
+    },
+    {
+      "typeVersion": 4.2,
+      "position": [
+        480,
+        300
+      ],
+      "id": "or-fetch",
+      "name": "Fetch overdue loans",
+      "type": "n8n-nodes-base.httpRequest",
+      "retryOnFail": true,
+      "maxTries": 4,
+      "waitBetweenTries": 2000,
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $env.CONVEX_SITE_URL }}/n8n/overdue-loans",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-LendLoop-Signature",
+              "value": "={{ $json.signature }}"
+            },
+            {
+              "name": "X-LendLoop-Timestamp",
+              "value": "={{ $json.timestamp }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 10000
+        }
+      }
+    },
+    {
+      "typeVersion": 2,
+      "position": [
+        720,
+        300
+      ],
+      "id": "or-expand",
+      "name": "Expand loans",
+      "type": "n8n-nodes-base.code",
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const loans = $json.loans || [];\nif (!Array.isArray(loans) || loans.length === 0) {\n  return [{ json: { empty: true } }];\n}\nreturn loans.map((loan) => ({ json: { empty: false, ...loan } }));"
+      }
+    },
+    {
+      "typeVersion": 2,
+      "position": [
+        960,
+        300
+      ],
+      "id": "or-if-empty",
+      "name": "Has loans?",
+      "type": "n8n-nodes-base.if",
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "empty-check",
+              "leftValue": "={{ $json.empty }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "false",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "typeVersion": 2,
+      "position": [
+        1200,
+        200
+      ],
+      "id": "or-sign-claim",
+      "name": "Sign claim",
+      "type": "n8n-nodes-base.code",
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const crypto = require('crypto');\nconst secret = $env.LENDLOOP_HMAC_SECRET;\nif (!secret) {\n  throw new Error('LENDLOOP_HMAC_SECRET is not set');\n}\nreturn $input.all().map((item) => {\n  const body = {\n    loanId: item.json.loanId,\n    idempotencyKey: item.json.idempotencyKey,\n  };\n  const rawBody = JSON.stringify(body);\n  const timestamp = String(Math.floor(Date.now() / 1000));\n  const signature = 'sha256=' + crypto.createHmac('sha256', secret).update(timestamp + '.' + rawBody).digest('hex');\n  return { json: { ...item.json, rawBody, timestamp, signature } };\n});"
+      }
+    },
+    {
+      "typeVersion": 4.2,
+      "position": [
+        1440,
+        200
+      ],
+      "id": "or-claim",
+      "name": "Claim reminder",
+      "type": "n8n-nodes-base.httpRequest",
+      "retryOnFail": true,
+      "maxTries": 4,
+      "waitBetweenTries": 2000,
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CONVEX_SITE_URL }}/n8n/reminder-claim",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "X-LendLoop-Signature",
+              "value": "={{ $json.signature }}"
+            },
+            {
+              "name": "X-LendLoop-Timestamp",
+              "value": "={{ $json.timestamp }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "string",
+        "body": "={{ $json.rawBody }}",
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "options": {
+          "timeout": 10000
+        }
+      }
+    },
+    {
+      "typeVersion": 2,
+      "position": [
+        1680,
+        200
+      ],
+      "id": "or-merge-claim",
+      "name": "Merge claim result",
+      "type": "n8n-nodes-base.code",
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const loans = $('Sign claim').all();\nreturn $input.all().map((item, index) => ({\n  json: {\n    ...loans[index].json,\n    claimed: Boolean(item.json.claimed),\n    duplicate: Boolean(item.json.duplicate),\n  },\n}));"
+      }
+    },
+    {
+      "typeVersion": 2,
+      "position": [
+        1920,
+        200
+      ],
+      "id": "or-if-claimed",
+      "name": "Claimed?",
+      "type": "n8n-nodes-base.if",
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "claimed-check",
+              "leftValue": "={{ $json.claimed }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "typeVersion": 2,
+      "position": [
+        2160,
+        120
+      ],
+      "id": "or-notify",
+      "name": "Send reminder",
+      "type": "n8n-nodes-base.code",
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const results = [];\nfor (const item of $input.all()) {\n  const loan = item.json;\n  const summary = 'Overdue reminder for ' + (loan.borrowerDisplayName || 'Neighbor') + ': ' + (loan.toolName || 'tool') + ' was due ' + (loan.endDate || '');\n  console.log(summary);\n  const slackUrl = $env.SLACK_WEBHOOK_URL;\n  if (slackUrl) {\n    await this.helpers.httpRequest({\n      method: 'POST',\n      url: slackUrl,\n      body: { text: summary },\n      json: true,\n    });\n  }\n  results.push({\n    json: {\n      loanId: loan.loanId,\n      requestId: loan.loanId,\n      idempotencyKey: loan.idempotencyKey,\n      kind: 'reminder',\n      event: 'overdue',\n      status: 'overdue',\n      summary: 'Reminder sent',\n    },\n  });\n}\nreturn results;"
+      }
+    },
+    {
+      "typeVersion": 2,
+      "position": [
+        2400,
+        120
+      ],
+      "id": "or-sign-write",
+      "name": "Sign reminder write-back",
+      "type": "n8n-nodes-base.code",
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const crypto = require('crypto');\nconst secret = $env.LENDLOOP_HMAC_SECRET;\nif (!secret) {\n  throw new Error('LENDLOOP_HMAC_SECRET is not set');\n}\nreturn $input.all().map((item) => {\n  const body = {\n    idempotencyKey: item.json.idempotencyKey,\n    status: 'sent',\n    summary: item.json.summary || 'Notification sent',\n    requestId: item.json.requestId,\n    kind: item.json.kind || 'notification',\n    event: item.json.status || item.json.event || 'status',\n  };\n  const rawBody = JSON.stringify(body);\n  const timestamp = String(Math.floor(Date.now() / 1000));\n  const signature = 'sha256=' + crypto.createHmac('sha256', secret).update(timestamp + '.' + rawBody).digest('hex');\n  return { json: { rawBody, timestamp, signature } };\n});"
+      }
+    },
+    {
+      "typeVersion": 4.2,
+      "position": [
+        2640,
+        120
+      ],
+      "id": "or-write",
+      "name": "Write reminder status",
+      "type": "n8n-nodes-base.httpRequest",
+      "retryOnFail": true,
+      "maxTries": 4,
+      "waitBetweenTries": 2000,
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CONVEX_SITE_URL }}/n8n/activity",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "X-LendLoop-Signature",
+              "value": "={{ $json.signature }}"
+            },
+            {
+              "name": "X-LendLoop-Timestamp",
+              "value": "={{ $json.timestamp }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "string",
+        "body": "={{ $json.rawBody }}",
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "options": {
+          "timeout": 10000
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Daily 08:00": {
+      "main": [
+        [
+          {
+            "node": "Sign overdue fetch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run manually": {
+      "main": [
+        [
+          {
+            "node": "Sign overdue fetch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign overdue fetch": {
+      "main": [
+        [
+          {
+            "node": "Fetch overdue loans",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch overdue loans": {
+      "main": [
+        [
+          {
+            "node": "Expand loans",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Expand loans": {
+      "main": [
+        [
+          {
+            "node": "Has loans?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has loans?": {
+      "main": [
+        [
+          {
+            "node": "Sign claim",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Sign claim": {
+      "main": [
+        [
+          {
+            "node": "Claim reminder",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claim reminder": {
+      "main": [
+        [
+          {
+            "node": "Merge claim result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Merge claim result": {
+      "main": [
+        [
+          {
+            "node": "Claimed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claimed?": {
+      "main": [
+        [
+          {
+            "node": "Send reminder",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Send reminder": {
+      "main": [
+        [
+          {
+            "node": "Sign reminder write-back",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign reminder write-back": {
+      "main": [
+        [
+          {
+            "node": "Write reminder status",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}
